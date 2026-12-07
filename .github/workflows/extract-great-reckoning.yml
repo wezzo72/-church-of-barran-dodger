@@ -2,6 +2,9 @@ name: Extract Great Reckoning PDF text
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/extract-great-reckoning.yml"
 
 permissions:
   contents: write
