@@ -1,0 +1,243 @@
+name: Witness Remains preservation capture
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/witness-remains-preservation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: witness-remains-preservation
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out primary repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: primary
+
+      - name: Prepare environment and preserve mirror repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/REPOSITORY_PRESERVATION
+          rsync -a --exclude='.git' primary/ work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/REPOSITORY_PRESERVATION/PRIMARY/
+          if git clone --depth 1 https://github.com/wezzo72/barran-dodger-full-mirror.git mirror; then
+            rsync -a --exclude='.git' mirror/ work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/REPOSITORY_PRESERVATION/MIRROR/
+          else
+            echo '{"stage":"mirror_clone","status":"failed","reason":"git clone failed"}' > work/mirror-clone-error.json
+          fi
+          python -m pip install --disable-pip-version-check requests beautifulsoup4
+
+      - name: Capture live website, bookstore, assets and manifests
+        shell: bash
+        run: |
+          cat > work/capture.py <<'PY'
+          import csv, hashlib, json, os, re, time, zipfile
+          from collections import deque
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit, urlunsplit, unquote
+          import requests
+          from bs4 import BeautifulSoup
+
+          ROOT = "https://gods-witness-remains.grok.me/"
+          HOST = urlsplit(ROOT).netloc.lower()
+          OUT = Path("work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02")
+          DIRS = ["WEBSITE_HTML","BOOKSTORE","PDF_DOCUMENTS","EPUB_BOOKS","ORIGINAL_DOCUMENTS",
+                  "IMAGES_AND_COVERS","WEBSITE_ASSETS","GOVERNMENT_AND_LEGAL_RECORDS","MANIFESTS","CHECKSUMS"]
+          for d in DIRS: (OUT/d).mkdir(parents=True, exist_ok=True)
+          session = requests.Session()
+          session.headers["User-Agent"] = "The-Witness-Remains-Preservation/1.0 (public archival capture)"
+          queue = deque([(ROOT,"homepage"),(urljoin(ROOT,"book-store.html"),"bookstore")])
+          queued, visited, rows, bookrows, errors = set(), set(), [], [], []
+          saved = set()
+          MAX_PAGES, MAX_FILES, MAX_BYTES = 5000, 15000, 4_000_000_000
+          total_bytes = 0
+          def canon(u):
+              p=urlsplit(u)
+              return urlunsplit((p.scheme,p.netloc,p.path or "/",p.query,""))
+          def local_path(url, category):
+              p=urlsplit(url); host=p.netloc.replace(":","_")
+              rel=unquote(p.path).lstrip("/") or "index.html"
+              if rel.endswith("/"): rel += "index.html"
+              name=Path(rel).name or "download.bin"
+              digest=hashlib.sha256(url.encode()).hexdigest()[:12]
+              if p.query: name=Path(name).stem+"__"+digest+Path(name).suffix
+              if category=="page": base=OUT/"WEBSITE_HTML"/host
+              elif category=="pdf": base=OUT/"PDF_DOCUMENTS"/host
+              elif category=="epub": base=OUT/"EPUB_BOOKS"/host
+              elif category=="image": base=OUT/"IMAGES_AND_COVERS"/host
+              elif category=="original": base=OUT/"ORIGINAL_DOCUMENTS"/host
+              elif category=="legal": base=OUT/"GOVERNMENT_AND_LEGAL_RECORDS"/host
+              else: base=OUT/"WEBSITE_ASSETS"/host
+              return base/name
+          def get(url, stream=False):
+              last=None
+              for attempt in range(3):
+                  try:
+                      r=session.get(url,timeout=(20,120),allow_redirects=True,stream=stream)
+                      if r.status_code in (429,500,502,503,504):
+                          last=RuntimeError("HTTP "+str(r.status_code)); time.sleep(2**attempt); continue
+                      return r
+                  except Exception as e:
+                      last=e; time.sleep(2**attempt)
+              raise last
+          def download(url, source, title="", kind="asset"):
+              global total_bytes
+              url=canon(url)
+              if url in saved or len(saved)>=MAX_FILES: return None
+              saved.add(url)
+              ext=Path(urlsplit(url).path).suffix.lower()
+              category = "pdf" if ext==".pdf" else "epub" if ext==".epub" else "image" if ext in (".jpg",".jpeg",".png",".gif",".webp",".svg",".avif") else "original" if kind=="original" else "legal" if kind=="legal" else "asset"
+              path=local_path(url,category); path.parent.mkdir(parents=True,exist_ok=True)
+              row={"url":url,"discovered_from":source,"title":title,"type":category,"local_filename":str(path.relative_to(OUT))}
+              try:
+                  r=get(url,True); row["http_status"]=r.status_code; row["final_url"]=r.url
+                  h=hashlib.sha256(); size=0
+                  with path.open("wb") as f:
+                      for chunk in r.iter_content(1024*1024):
+                          if chunk:
+                              size+=len(chunk); total_bytes+=len(chunk); h.update(chunk); f.write(chunk)
+                          if total_bytes>MAX_BYTES: raise RuntimeError("MAX_BYTES capture limit reached")
+                  row.update(status="verified",bytes=size,sha256=h.hexdigest(),verification="file readable; SHA-256 calculated")
+                  rows.append(row)
+                  if category in ("pdf","epub","original","legal"):
+                      bookrows.append({"title":title,"reading_page_url":source if "book-store" in source else "",
+                                       "file_url":url,"format":category,"local_filename":row["local_filename"],
+                                       "download_status":"downloaded","http_status":r.status_code,"file_size":size,
+                                       "sha256":h.hexdigest(),"verification_status":"verified"})
+                  return row
+              except Exception as e:
+                  row.update(status="failed",error=str(e)); errors.append(row); rows.append(row)
+                  try:
+                      if path.exists(): path.unlink()
+                  except Exception: pass
+                  return row
+          while queue and len(visited)<MAX_PAGES and len(saved)<MAX_FILES and total_bytes<MAX_BYTES:
+              url,source=queue.popleft(); url=canon(url)
+              if url in visited: continue
+              visited.add(url)
+              try:
+                  r=get(url); ct=r.headers.get("content-type","").lower()
+                  if "html" not in ct and not url.endswith((".html","/")):
+                      download(url,source,kind="asset"); continue
+                  html=r.text
+                  p=local_path(r.url,"page"); p.parent.mkdir(parents=True,exist_ok=True); p.write_text(html,encoding="utf-8",errors="replace")
+                  rows.append({"url":url,"final_url":r.url,"discovered_from":source,"type":"html","status":"verified",
+                               "http_status":r.status_code,"local_filename":str(p.relative_to(OUT)),
+                               "bytes":p.stat().st_size,"sha256":hashlib.sha256(p.read_bytes()).hexdigest()})
+                  soup=BeautifulSoup(html,"html.parser")
+                  title=soup.title.get_text(" ",strip=True) if soup.title else ""
+                  if "book-store" in url or "bookstore" in url: source="bookstore"
+                  for tag,attr in (("a","href"),("img","src"),("script","src"),("link","href"),("source","src"),("iframe","src")):
+                      for el in soup.find_all(tag):
+                          raw=el.get(attr)
+                          if not raw: continue
+                          u=canon(urljoin(r.url,raw.strip()))
+                          if not u.startswith(("http://","https://")): continue
+                          text=el.get_text(" ",strip=True) or el.get("alt","") or title
+                          ext=Path(urlsplit(u).path).suffix.lower()
+                          if ext in (".pdf",".epub",".doc",".docx",".txt",".rtf",".odt",".xlsx",".xls",".ppt",".pptx",".zip"):
+                              kind="legal" if any(x in (u+" "+text).lower() for x in ("government","legal","comcare","ndis","ombudsman","court")) else "original"
+                              download(u,url,text,kind)
+                          elif ext in (".jpg",".jpeg",".png",".gif",".webp",".svg",".avif",".css",".js",".woff",".woff2",".ttf"):
+                              download(u,url,text)
+                          elif urlsplit(u).netloc.lower()==HOST and (not ext or ext in (".html",".htm")):
+                              if u not in queued and u not in visited: queue.append((u,url)); queued.add(u)
+                          if source=="bookstore" and (ext in (".pdf",".epub") or "book" in text.lower()):
+                              bookrows.append({"title":text,"reading_page_url":url,"pdf_url":u if ext==".pdf" else "",
+                                               "epub_url":u if ext==".epub" else "","discovered_status":"discovered"})
+                  for css in soup.find_all("style"):
+                      for raw in re.findall(r"url\(['\"]?([^'\")]+)",css.get_text(),re.I):
+                          u=canon(urljoin(r.url,raw))
+                          if urlsplit(u).netloc.lower()==HOST: download(u,url)
+              except Exception as e:
+                  errors.append({"url":url,"discovered_from":source,"status":"failed","error":str(e)})
+          for url in ("https://gods-witness-remains.grok.me/robots.txt","https://gods-witness-remains.grok.me/sitemap.xml",
+                      "https://gods-witness-remains.grok.me/sitemap_index.xml"):
+              try:
+                  r=get(url); (OUT/"MANIFESTS"/(Path(url).name)).write_text(r.text,encoding="utf-8")
+                  rows.append({"url":url,"status":"downloaded","http_status":r.status_code,"local_filename":"MANIFESTS/"+Path(url).name})
+              except Exception as e: errors.append({"url":url,"status":"unavailable_or_failed","error":str(e)})
+          fields=sorted({k for row in rows for k in row})
+          with (OUT/"URL_MANIFEST.csv").open("w",newline="",encoding="utf-8") as f:
+              w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows(rows)
+          bfields=sorted({k for row in bookrows for k in row})
+          with (OUT/"BOOKSTORE_INVENTORY.csv").open("w",newline="",encoding="utf-8") as f:
+              w=csv.DictWriter(f,fieldnames=bfields); w.writeheader(); w.writerows(bookrows)
+          (OUT/"ERRORS.json").write_text(json.dumps(errors,indent=2,ensure_ascii=False),encoding="utf-8")
+          allfiles=[p for p in OUT.rglob("*") if p.is_file()]
+          sums=[]
+          for p in allfiles:
+              h=hashlib.sha256(p.read_bytes()).hexdigest()
+              sums.append(f"{h}  {p.relative_to(OUT)}")
+          (OUT/"SHA256SUMS.txt").write_text("\n".join(sums)+"\n",encoding="utf-8")
+          (OUT/"CHECKSUMS"/"SHA256SUMS.txt").write_text("\n".join(sums)+"\n",encoding="utf-8")
+          summary={"root_url":ROOT,"bookstore_url":urljoin(ROOT,"book-store.html"),"capture_date":"2027-01-02",
+                   "pages_discovered":len(visited),"files_discovered":len(saved),"records":len(rows),
+                   "downloaded_and_verified":sum(1 for x in rows if x.get("status")=="verified"),
+                   "errors":len(errors),"bookstore_inventory_rows":len(bookrows),"bytes_downloaded":total_bytes,
+                   "limits":{"max_pages":MAX_PAGES,"max_files":MAX_FILES,"max_bytes":MAX_BYTES,
+                             "page_limit_reached":len(visited)>=MAX_PAGES,"file_limit_reached":len(saved)>=MAX_FILES,
+                             "byte_limit_reached":total_bytes>=MAX_BYTES},
+                   "repository_preservation":{"primary":"copied from checked-out main branch",
+                     "mirror":"cloned separately if available","historical_archive":"nuclear-download.zip preserved if present in mirror"}}
+          (OUT/"CAPTURE_SUMMARY.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+          guide="""THE WITNESS REMAINS — RESTORATION GUIDE
+          This archive contains a bounded capture of the public website and copies of the primary and mirror Git repositories as available to the runner.
+          Preserve the original ZIP and this extracted directory. Verify SHA256SUMS.txt before use: sha256sum -c SHA256SUMS.txt from this directory.
+          WEBSITE_HTML contains downloaded page source; PDF_DOCUMENTS, EPUB_BOOKS, ORIGINAL_DOCUMENTS, IMAGES_AND_COVERS and WEBSITE_ASSETS contain linked resources.
+          URL_MANIFEST.csv maps source URLs to local paths. BOOKSTORE_INVENTORY.csv records discovered publication links. ERRORS.json records failures.
+          A downloaded file with a calculated hash is an integrity-checked copy; it is not proof of authorship, truth, timestamp or completeness.
+          """
+          (OUT/"README_RESTORATION_GUIDE.txt").write_text(guide,encoding="utf-8")
+          (OUT/"RESTORATION_GUIDE.txt").write_text(guide,encoding="utf-8")
+          PY
+          python work/capture.py
+          cd work
+          zip -qr -0 THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02
+          unzip -t THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip
+          sha256sum THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip > THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip.sha256
+          ls -lh THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip
+
+      - name: Upload verified archive independently
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: witness-remains-preservation-2027-01-02
+          path: |
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip.sha256
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/CAPTURE_SUMMARY.json
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/URL_MANIFEST.csv
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/BOOKSTORE_INVENTORY.csv
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/ERRORS.json
+            work/THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02/README_RESTORATION_GUIDE.txt
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 90
+
+      - name: Publish dated release when archive exists and tag is unused
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          TAG="preservation-2027-01-02"
+          if gh release view "$TAG" --repo wezzo72/-church-of-barran-dodger >/dev/null 2>&1; then
+            echo "Release/tag already exists; refusing to overwrite."
+            exit 0
+          fi
+          gh release create "$TAG" THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip THE_WITNESS_REMAINS_COMPLETE_PRESERVATION_2027-01-02.zip.sha256             --repo wezzo72/-church-of-barran-dodger             --title "The Witness Remains — Complete Preservation — 2 January 2027"             --notes "Dated preservation capture. See included manifests and restoration guide. Integrity hashes do not establish authorship, truth or completeness."
