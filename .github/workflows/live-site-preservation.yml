@@ -1,0 +1,250 @@
+name: Fresh live-site preservation capture
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/live-site-preservation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-site-preservation
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install crawler dependencies
+        run: python -m pip install --upgrade requests beautifulsoup4
+
+      - name: Crawl the current public website and linked publications
+        shell: bash
+        run: |
+          mkdir -p preservation-output
+          cat > /tmp/capture.py <<'PY'
+          import csv, hashlib, json, os, re, time, zipfile
+          from collections import deque
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit, urlunsplit
+          import requests
+          from bs4 import BeautifulSoup
+
+          ROOT = "https://gods-witness-remains.grok.me/"
+          BOOKSTORE = urljoin(ROOT, "book-store.html")
+          HOST = urlsplit(ROOT).netloc.lower()
+          OUT = Path("preservation-output")
+          SITE = OUT / "website"
+          DOCS = OUT / "linked-publications"
+          ASSETS = OUT / "assets"
+          for p in (SITE, DOCS, ASSETS): p.mkdir(parents=True, exist_ok=True)
+          MAX_PAGES = 5000
+          MAX_FILES = 15000
+          SESSION = requests.Session()
+          SESSION.headers.update({"User-Agent": "BarranDodgerPreservationBot/1.0 (public archival crawl)"})
+          queue = deque([ROOT, BOOKSTORE])
+          queued = {ROOT, BOOKSTORE}
+          pages, files, errors, url_rows = [], [], [], []
+          seen_files = set()
+
+          def clean_url(u):
+              p = urlsplit(u)
+              return urlunsplit((p.scheme, p.netloc, p.path or "/", p.query, ""))
+
+          def safe_path(url, base, default_name="index.html"):
+              p = urlsplit(url)
+              rel = p.path.lstrip("/") or default_name
+              if rel.endswith("/"): rel += default_name
+              if not Path(rel).suffix: rel += ".html"
+              if p.query:
+                  h = hashlib.sha256(p.query.encode()).hexdigest()[:10]
+                  q = Path(rel)
+                  rel = str(q.with_name(q.stem + "__q" + h + q.suffix))
+              return base / rel
+
+          def fetch(url):
+              for attempt in range(3):
+                  try:
+                      r = SESSION.get(url, timeout=(20, 90), allow_redirects=True)
+                      r.raise_for_status()
+                      return r
+                  except Exception as e:
+                      err = str(e)
+                      if attempt == 2: raise
+                      time.sleep(2 * (attempt + 1))
+              raise RuntimeError("unreachable")
+
+          def save_binary(url, category):
+              url = clean_url(url)
+              if url in seen_files or len(files) >= MAX_FILES: return
+              seen_files.add(url)
+              try:
+                  r = fetch(url)
+                  final = r.url
+                  name = safe_path(final, DOCS if category == "document" else ASSETS,
+                                   "download.bin")
+                  if category == "document":
+                      host = urlsplit(final).netloc.replace(":", "_")
+                      name = DOCS / host / name.relative_to(DOCS)
+                  else:
+                      host = urlsplit(final).netloc.replace(":", "_")
+                      name = ASSETS / host / name.relative_to(ASSETS)
+                  name.parent.mkdir(parents=True, exist_ok=True)
+                  name.write_bytes(r.content)
+                  row = {"url":url,"final_url":final,"type":category,"status":"downloaded",
+                         "http_status":r.status_code,"content_type":r.headers.get("content-type",""),
+                         "bytes":len(r.content),"local_path":str(name.relative_to(OUT))}
+                  files.append(row); url_rows.append(row)
+              except Exception as e:
+                  row = {"url":url,"type":category,"status":"failed","error":str(e)}
+                  errors.append(row); url_rows.append(row)
+
+          def enqueue_page(url):
+              url = clean_url(url)
+              p = urlsplit(url)
+              if p.scheme in ("http","https") and p.netloc.lower() == HOST and url not in queued:
+                  queued.add(url); queue.append(url)
+
+          def inspect_css(css, base_url):
+              for raw in re.findall(r'url\(\s*[\'"]?([^\'")]+)', css, flags=re.I):
+                  u = clean_url(urljoin(base_url, raw.strip()))
+                  if u.startswith(("http://","https://")):
+                      save_binary(u, "asset")
+              for raw in re.findall(r'@import\s+[\'"]([^\'"]+)', css, flags=re.I):
+                  u = clean_url(urljoin(base_url, raw.strip()))
+                  if urlsplit(u).netloc.lower() == HOST: save_binary(u, "asset")
+
+          while queue and len(pages) < MAX_PAGES:
+              url = queue.popleft()
+              try:
+                  r = fetch(url)
+                  ctype = r.headers.get("content-type","").lower()
+                  if "html" not in ctype and not urlsplit(r.url).path.lower().endswith((".html",".htm","/")):
+                      errors.append({"url":url,"status":"not_html","content_type":ctype})
+                      continue
+                  soup = BeautifulSoup(r.content, "html.parser")
+                  dest = safe_path(url, SITE)
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(r.content)
+                  pages.append({"url":url,"final_url":r.url,"status":"saved","http_status":r.status_code,
+                                "bytes":len(r.content),"local_path":str(dest.relative_to(OUT))})
+                  url_rows.append(pages[-1])
+
+                  for tag, attr in (("a","href"),("iframe","src"),("frame","src")):
+                      for el in soup.find_all(tag):
+                          raw = el.get(attr)
+                          if not raw: continue
+                          u = clean_url(urljoin(r.url, raw.strip()))
+                          ext = Path(urlsplit(u).path).suffix.lower()
+                          if ext in (".pdf",".epub",".doc",".docx",".xls",".xlsx",".zip",".txt",".m4a",".mp3"):
+                              save_binary(u, "document")
+                          elif urlsplit(u).netloc.lower() == HOST:
+                              enqueue_page(u)
+
+                  for tag, attrs in (("img",["src","data-src"]),("script",["src"]),
+                                     ("source",["src"]),("video",["poster","src"]),
+                                     ("audio",["src"]),("link",["href"])):
+                      for el in soup.find_all(tag):
+                          if tag == "link" and el.get("rel") and not any(x in el.get("rel",[]) for x in ("stylesheet","icon","preload")):
+                              continue
+                          for attr in attrs:
+                              raw = el.get(attr)
+                              if not raw or raw.startswith(("data:","javascript:","mailto:")): continue
+                              u = clean_url(urljoin(r.url, raw.strip()))
+                              if urlsplit(u).netloc.lower() == HOST:
+                                  save_binary(u, "asset")
+                  for el in soup.find_all("source", srcset=True):
+                      for item in el.get("srcset","").split(","):
+                          raw = item.strip().split(" ")[0]
+                          if raw:
+                              u = clean_url(urljoin(r.url, raw))
+                              if urlsplit(u).netloc.lower() == HOST: save_binary(u, "asset")
+              except Exception as e:
+                  errors.append({"url":url,"status":"failed","error":str(e)})
+              if len(pages) % 25 == 0:
+                  print(f"Captured {len(pages)} HTML pages; {len(files)} files; {len(errors)} errors")
+
+          # Parse saved CSS and fetch referenced same-host font/image assets.
+          for cssfile in list(ASSETS.rglob("*.css")):
+              try:
+                  text = cssfile.read_text("utf-8", errors="ignore")
+                  rel = cssfile.relative_to(ASSETS)
+                  source_url = ROOT.rstrip("/") + "/" + str(rel)
+                  inspect_css(text, source_url)
+              except Exception as e:
+                  errors.append({"url":str(cssfile),"status":"css_parse_failed","error":str(e)})
+
+          # Inventory and SHA-256 every captured file.
+          checks = []
+          for path in sorted(OUT.rglob("*")):
+              if path.is_file() and path.name not in ("SHA256SUMS.txt",):
+                  h = hashlib.sha256()
+                  with path.open("rb") as f:
+                      for chunk in iter(lambda:f.read(1024*1024), b""): h.update(chunk)
+                  checks.append(f"{h.hexdigest()}  {path.relative_to(OUT)}")
+          (OUT/"SHA256SUMS.txt").write_text("\n".join(checks)+"\n", encoding="utf-8")
+          with (OUT/"URL_MANIFEST.csv").open("w", newline="", encoding="utf-8") as f:
+              cols = sorted({k for row in url_rows for k in row})
+              w = csv.DictWriter(f, fieldnames=cols); w.writeheader(); w.writerows(url_rows)
+          (OUT/"ERRORS.json").write_text(json.dumps(errors, indent=2, ensure_ascii=False), encoding="utf-8")
+          summary = {
+              "capture_started_utc": os.environ.get("CAPTURE_STARTED_UTC"),
+              "root": ROOT, "bookstore": BOOKSTORE, "host_crawled": HOST,
+              "html_pages_saved": len(pages), "linked_files_saved": len(files),
+              "errors_or_unresolved": len(errors), "page_limit": MAX_PAGES,
+              "file_limit": MAX_FILES, "page_limit_reached": bool(queue),
+              "file_limit_reached": len(files) >= MAX_FILES,
+              "completeness_note": "This is a link-discovered capture. Check ERRORS.json and URL_MANIFEST.csv; it cannot prove that unlinked or access-restricted material does not exist."
+          }
+          (OUT/"CAPTURE_SUMMARY.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+          (OUT/"README.txt").write_text(
+              "FRESH LIVE-SITE PRESERVATION CAPTURE\n"
+              "Source: " + ROOT + "\nBookstore: " + BOOKSTORE + "\n"
+              "Includes discovered same-host HTML pages, same-host assets, and linked publication files.\n"
+              "See URL_MANIFEST.csv, ERRORS.json, CAPTURE_SUMMARY.json and SHA256SUMS.txt.\n"
+              "A link-discovered capture is not proof that unlinked or access-restricted material is absent.\n",
+              encoding="utf-8")
+          print(json.dumps(summary, indent=2))
+          with zipfile.ZipFile("LIVE_SITE_PRESERVATION.zip","w",compression=zipfile.ZIP_DEFLATED,compresslevel=1,allowZip64=True) as z:
+              for p in OUT.rglob("*"):
+                  if p.is_file(): z.write(p, p.relative_to(OUT.parent))
+          print("Created LIVE_SITE_PRESERVATION.zip")
+          PY
+          CAPTURE_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)" python /tmp/capture.py
+
+      - name: Upload a temporary downloadable workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-site-preservation
+          path: LIVE_SITE_PRESERVATION.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish a dated GitHub Release with the fresh ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="live-capture-$(date -u +%Y%m%d-%H%M%S)"
+          SIZE="$(stat -c%s LIVE_SITE_PRESERVATION.zip)"
+          if [ "$SIZE" -le 1900000000 ]; then
+            gh release create "$TAG" LIVE_SITE_PRESERVATION.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Fresh live-site preservation capture ${TAG}" \
+              --notes "Fresh link-discovered capture of https://gods-witness-remains.grok.me/ and its bookstore. Inspect the ZIP's CAPTURE_SUMMARY.json, URL_MANIFEST.csv, ERRORS.json and SHA256SUMS.txt. This capture cannot prove unlinked or access-restricted material is absent." \
+              --latest=false
+          else
+            split -b 1800m -d -a 3 LIVE_SITE_PRESERVATION.zip LIVE_SITE_PRESERVATION.zip.part-
+            gh release create "$TAG" LIVE_SITE_PRESERVATION.zip.part-* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Fresh live-site preservation capture ${TAG} (multipart)" \
+              --notes "The ZIP exceeded the single-file upload threshold and is split into numbered parts. Concatenate the parts in order to reconstruct LIVE_SITE_PRESERVATION.zip. Inspect the included manifests and checksums. This is a link-discovered capture, not proof that unlinked or access-restricted material is absent." \
+              --latest=false
+          fi
